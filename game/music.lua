@@ -1,310 +1,354 @@
-local Music = {}
-local Settings = require("settings")
+--[[
+Background music, played from the .orc/.sco pieces in lib/partitura/themes.
 
-local function bytebeat1(t)
-  local y = t % 16384
-  local drum = 0
-  if y ~= 0 then
-    local div = 3000 / y
-    drum = (math.floor(div) % 2) * 35
-  end
-  local idx = math.floor(t / 65536) % 4
-  local mults = "6689"
-  local mult = tonumber(mults:sub(idx + 1, idx + 1))
-  local temp = t * mult / 24
-  local x = math.floor(temp) % 128
-  local bass = x * y / 40000
-  local t8 = math.floor(t / 256)
-  local t10 = math.floor(t / 1024)
-  local t14 = math.floor(t / 16384)
-  local t8_low = t8 % 64
-  local t10_low = t10 % 64
-  local t14_low = t14 % 64
-  local x_low = x % 64
-  local xor_low = 0
-  local pow = 1
-  local a = t8_low
-  local b = t10_low
-  for _ = 1, 6 do
-    local ba = a % 2
-    local bb = b % 2
-    if ba ~= bb then
-      xor_low = xor_low + pow
-    end
-    a = math.floor(a / 2)
-    b = math.floor(b / 2)
-    pow = pow * 2
-  end
-  local bor1 = 0
-  a = xor_low
-  b = t14_low
-  pow = 1
-  for _ = 1, 6 do
-    local ba = a % 2
-    local bb = b % 2
-    if ba == 1 or bb == 1 then
-      bor1 = bor1 + pow
-    end
-    a = math.floor(a / 2)
-    b = math.floor(b / 2)
-    pow = pow * 2
-  end
-  local lead = 0
-  a = bor1
-  b = x_low
-  pow = 1
-  for _ = 1, 6 do
-    local ba = a % 2
-    local bb = b % 2
-    if ba == 1 or bb == 1 then
-      lead = lead + pow
-    end
-    a = math.floor(a / 2)
-    b = math.floor(b / 2)
-    pow = pow * 2
-  end
-  return drum + bass + lead
-end
+Native builds render the whole piece up front, split across threads, and loop
+it as a static source, so playback is free afterwards. Web has no JIT, so a full
+render would take too long: there the piece is streamed in small buffers at
+8 kHz instead.
 
--- Samples one step of a melody string as a square-wave note (see bytebeat2)
-local function sample_note(pattern, octave, rate_exponent, period, t)
-  local idx = (math.floor(t / (2 ^ rate_exponent)) % period) + 1
-  local char_code = pattern:byte(idx) or 32
-  if char_code == 32 then
-    return 0
-  end
-  return (t % 32) * math.pow(2, char_code / 12 - octave)
-end
-
-local function bytebeat2(t)
-  local part1 = sample_note("0 0     7 7     037:<<", 6, 10, 32, t)
-  local part2 = 0
-  if math.floor(t / 4096) % 2 == 1 then
-    local env = (4096 - (t % 4096)) / 4096
-    part2 = sample_note("037", 4, 8, 3, t) * env
-  end
-  return part1 + part2
-end
-
-local function combined_bytebeat(t)
-  return bytebeat1(t) + bytebeat2(t)
-end
-
-local function generate_buffer_samples(buffer, start_playback_time, num_samples, step, amplitude, cycle_length)
-  local current_playback_time = start_playback_time
-  for i = 0, num_samples - 1 do
-    local s = combined_bytebeat(current_playback_time)
-    local sample = ((s / 128) - 1) * amplitude
-    buffer:setSample(i, sample)
-    current_playback_time = current_playback_time + step
-    if current_playback_time >= cycle_length then
-      current_playback_time = current_playback_time - cycle_length
-    end
-  end
-  return current_playback_time
-end
-
-local function create_audio_source(sound_data, is_muted)
-  local source = love.audio.newSource(sound_data, "static")
-  source:setLooping(true)
-  source:setVolume(is_muted and 0 or Settings.IS_MUSIC_VOLUME)
-  source:play()
-  return source
-end
-
-local source
-local queue_source
-local is_generating = false
-local is_muted = not Settings.IS_MUSIC_ENABLED
-local playback_time = 0
-local cycle_length = 1572864
-local full_rate = 32000
-local web_rate = 8000
-local amplitude = 0.2
-local buffer_size = 512
-local web_buffer_count = 256
-local web_step = full_rate / web_rate
-
-local generation_thread
-local sound_data_channel = love.thread.getChannel("sound_data")
-local is_generating_sound_data = false
-local is_ready = false
-
-function Music.stop()
-  if source then
-    source:stop()
-    source = nil
-  end
-  if queue_source then
-    queue_source:stop()
-    queue_source = nil
-  end
-  is_generating = false
-  is_generating_sound_data = false
-  is_ready = false
-  if generation_thread then
-    generation_thread:wait()
-    generation_thread = nil
-  end
-end
-
--- Enable to adjust music volume
-function Music.toggle_mute(mute)
-  is_muted = mute
-
-  local final_volume = is_muted and 0 or Settings.IS_MUSIC_VOLUME
-
-  if source then
-    source:setVolume(final_volume)
-  end
-  if queue_source then
-    queue_source:setVolume(final_volume)
-  end
-end
-
-local generate_sound_data_code = [[
-  require("love.sound")
-
-  local rate = 32000
-  local step = 1
-  local total_samples = 1572864
-  local bits = 16
-  local channels = 1
-  local amplitude = 0.2
-  local cycle_length = 1572864
-
-  local function xor_bits(a, b, bits)
-    local result = 0
-    local pow = 1
-    for _ = 1, bits do
-      local ba = a % 2
-      local bb = b % 2
-      if ba ~= bb then
-        result = result + pow
-      end
-      a = math.floor(a / 2)
-      b = math.floor(b / 2)
-      pow = pow * 2
-    end
-    return result
-  end
-
-  local function or_bits(a, b, bits)
-    local result = 0
-    local pow = 1
-    for _ = 1, bits do
-      local ba = a % 2
-      local bb = b % 2
-      if ba == 1 or bb == 1 then
-        result = result + pow
-      end
-      a = math.floor(a / 2)
-      b = math.floor(b / 2)
-      pow = pow * 2
-    end
-    return result
-  end
-
-  local function bytebeat1(t)
-    local y = t % 16384
-    local drum = 0
-    if y ~= 0 then
-      local div = 3000 / y
-      drum = (math.floor(div) % 2) * 35
-    end
-    local idx = math.floor(t / 65536) % 4
-    local mults = "6689"
-    local mult = tonumber(mults:sub(idx + 1, idx + 1))
-    local temp = t * mult / 24
-    local x = math.floor(temp) % 128
-    local bass = x * y / 40000
-    local t8 = math.floor(t / 256)
-    local t10 = math.floor(t / 1024)
-    local t14 = math.floor(t / 16384)
-    local t8_low = t8 % 64
-    local t10_low = t10 % 64
-    local t14_low = t14 % 64
-    local x_low = x % 64
-    local xor_low = xor_bits(t8_low, t10_low, 6)
-    local bor1 = or_bits(xor_low, t14_low, 6)
-    local lead = or_bits(bor1, x_low, 6)
-    return drum + bass + lead
-  end
-
-  local function sample_note(pattern, octave, rate_exponent, period, t)
-    local idx = (math.floor(t / (2 ^ rate_exponent)) % period) + 1
-    local char_code = pattern:byte(idx) or 32
-    if char_code == 32 then
-      return 0
-    end
-    return (t % 32) * math.pow(2, char_code / 12 - octave)
-  end
-
-  local function bytebeat2(t)
-    local part1 = sample_note("0 0     7 7     037:<<", 6, 10, 32, t)
-    local part2 = 0
-    if math.floor(t / 4096) % 2 == 1 then
-      local env = (4096 - (t % 4096)) / 4096
-      part2 = sample_note("037", 4, 8, 3, t) * env
-    end
-    return part1 + part2
-  end
-
-  local function combined_bytebeat(t)
-    return bytebeat1(t) + bytebeat2(t)
-  end
-
-  local sound_data = love.sound.newSoundData(total_samples, rate, bits, channels)
-
-  local current_playback_time = 0
-  for i = 0, total_samples - 1 do
-    local s = combined_bytebeat(current_playback_time)
-    current_playback_time = current_playback_time + step
-    if current_playback_time >= cycle_length then
-      current_playback_time = current_playback_time - cycle_length
-    end
-    local sample = ((s / 128) - 1) * amplitude
-    sound_data:setSample(i, sample)
-  end
-
-  love.thread.getChannel("sound_data"):push(sound_data)
+A broken piece is printed and skipped, never fatal: whatever was playing keeps
+playing and is_ready() still turns true, so the splash screen cannot hang.
 ]]
 
-function Music.play()
-  if source then
-    source:stop()
-    source = nil
-  end
-  if queue_source then
-    queue_source:stop()
-    queue_source = nil
-  end
-  is_generating = false
-  is_ready = false
-  playback_time = 0
+local Music = {}
+local Settings = require("settings")
+local engine = require("lib.partitura.engine")
+local themes = require("lib.partitura.themes")
 
-  local is_web = Settings.IS_WEB
+local THREAD_PATH = "lib/partitura/thread_render.lua"
+local CHANNEL_NAME = "partitura_music"
+local CANCEL_CHANNEL_NAME = "partitura_music_gen"
 
-  if not is_web then
-    if not is_generating_sound_data then
-      generation_thread = love.thread.newThread(generate_sound_data_code)
-      generation_thread:start()
-      is_generating_sound_data = true
+local NATIVE_RATE = 32000
+local WEB_RATE = 8000
+local WEB_TICK_STEP = NATIVE_RATE / WEB_RATE
+
+-- 16 buffers of 64 ms is about one second of slack, enough to ride out a slow
+-- frame. Filling more up front would stall the first web frames.
+local BUFFER_SECONDS = 0.064
+local WEB_BUFFER_COUNT = 16
+local WEB_INITIAL_BUFFERS = 4
+local WEB_BUFFERS_PER_FRAME = 1
+
+-- A thread is only worth starting if it gets a decent chunk of work.
+local MAX_RENDER_THREADS = 6
+local MIN_SAMPLES_PER_THREAD = 131072
+
+local CROSSFADE_SECONDS = 0.6
+
+-- Audible sources, newest last. Each keeps its own gain so a crossfade can
+-- move them independently of the user volume.
+local voices = {}
+local active_voice
+local fade
+local queue_source
+local program
+local render_threads = {}
+local render_sound_data
+local render_error
+local render_generation = 0
+local current_theme
+local pending_slices = {}
+local is_rendering = false
+local position = 0
+local is_ready = false
+local is_muted = not Settings.IS_MUSIC_ENABLED
+
+local function current_volume()
+  return is_muted and 0 or Settings.IS_MUSIC_VOLUME
+end
+
+local function apply_voice_volumes()
+  local volume = current_volume()
+  for _, voice in ipairs(voices) do
+    voice.source:setVolume(volume * voice.gain)
+  end
+end
+
+local function add_voice(new_source, loops)
+  local voice = { source = new_source, gain = 0 }
+  local crossfading = active_voice ~= nil and CROSSFADE_SECONDS > 0
+
+  if crossfading then
+    for _, existing in ipairs(voices) do
+      existing.gain_from = existing.gain
     end
+    fade = { elapsed = 0 }
   else
-    queue_source = love.audio.newQueueableSource(web_rate, 16, 1, web_buffer_count)
-    queue_source:setVolume(is_muted and 0 or Settings.IS_MUSIC_VOLUME)
+    voice.gain = 1
+  end
 
-    while queue_source:getFreeBufferCount() > 0 do
-      local buffer = love.sound.newSoundData(buffer_size, web_rate, 16, 1)
-      playback_time = generate_buffer_samples(buffer, playback_time, buffer_size, web_step, amplitude, cycle_length)
-      queue_source:queue(buffer)
+  if loops then
+    new_source:setLooping(true)
+  end
+  voices[#voices + 1] = voice
+  active_voice = voice
+  new_source:play()
+  apply_voice_volumes()
+end
+
+local function update_fade(dt)
+  if not fade then
+    return
+  end
+
+  fade.elapsed = fade.elapsed + dt
+  local progress = math.min(1, fade.elapsed / CROSSFADE_SECONDS)
+  -- smoothstep: a linear ramp has an audible kink at both ends
+  local shape = progress * progress * (3 - 2 * progress)
+
+  if active_voice then
+    active_voice.gain = shape
+  end
+  local alive = {}
+  for _, voice in ipairs(voices) do
+    if voice == active_voice then
+      alive[#alive + 1] = voice
+    else
+      voice.gain = (voice.gain_from or voice.gain) * (1 - shape)
+      if voice.gain > 0.001 then
+        alive[#alive + 1] = voice
+      else
+        voice.source:stop()
+      end
     end
+  end
+  voices = alive
+  apply_voice_volumes()
+  if progress >= 1 then
+    fade = nil
+  end
+end
 
-    queue_source:play()
-    is_generating = true
+local function stop_voices()
+  for _, voice in ipairs(voices) do
+    voice.source:stop()
+  end
+  voices = {}
+  active_voice = nil
+  fade = nil
+end
+
+-- Leaves the playing music alone so the next piece can crossfade over it.
+-- Old threads are told to stop but not joined, since waiting would block the
+-- main thread for the rest of their render. Their late messages are ignored by
+-- generation, because the new render may reuse the same slice offsets.
+local function cancel_render()
+  render_generation = render_generation + 1
+  love.thread.getChannel(CANCEL_CHANNEL_NAME):clear()
+  love.thread.getChannel(CANCEL_CHANNEL_NAME):push(render_generation)
+  render_threads = {}
+  pending_slices = {}
+  render_sound_data = nil
+  render_error = nil
+  is_rendering = false
+  love.thread.getChannel(CHANNEL_NAME):clear()
+  program = nil
+  position = 0
+end
+
+local function load_music(orchestra_path, score_path)
+  local orchestra = love.filesystem.read(orchestra_path)
+  local score = love.filesystem.read(score_path)
+  if not orchestra or not score then
+    return nil, "could not read " .. tostring(orchestra and score_path or orchestra_path)
+  end
+  local names = { orchestra_name = orchestra_path, score_name = score_path }
+  local ok, result = pcall(engine.load, orchestra, score, NATIVE_RATE, names)
+  if not ok then
+    return nil, tostring(result)
+  end
+  return result
+end
+
+local function queue_more_buffers(limit)
+  local buffer_size = math.floor(WEB_RATE * BUFFER_SECONDS)
+  local generated = 0
+  while generated < limit and queue_source:getFreeBufferCount() > 0 do
+    local samples = {}
+    engine.render_range(program, samples, position, buffer_size)
+    position = position + buffer_size
+    queue_source:queue(engine.to_sound_data(samples, WEB_RATE, buffer_size))
+    generated = generated + 1
+  end
+end
+
+local function start_streaming()
+  program.sample_rate = WEB_RATE
+  program.tick_step = WEB_TICK_STEP
+  program.loop = true
+
+  queue_source = love.audio.newQueueableSource(WEB_RATE, 16, 1, WEB_BUFFER_COUNT)
+  position = 0
+  queue_more_buffers(WEB_INITIAL_BUFFERS)
+  -- looping is done by the engine; a looping queue would replay stale buffers
+  add_voice(queue_source, false)
+  is_ready = true
+end
+
+local function split_piece(total_samples, threads)
+  local slices = {}
+  local first = 0
+  for index = 1, threads do
+    local last = index == threads and total_samples or math.floor(total_samples * index / threads)
+    slices[#slices + 1] = { first = first, count = last - first }
+    first = last
+  end
+  return slices
+end
+
+local function start_render_threads(orchestra_path, score_path)
+  love.thread.getChannel(CHANNEL_NAME):clear()
+  love.thread.getChannel(CANCEL_CHANNEL_NAME):clear()
+  love.thread.getChannel(CANCEL_CHANNEL_NAME):push(render_generation)
+
+  local total_samples = engine.total_samples(program)
+  local threads = math.min(MAX_RENDER_THREADS, math.floor(total_samples / MIN_SAMPLES_PER_THREAD))
+  threads = math.max(1, math.min(threads, love.system.getProcessorCount() or 1))
+
+  pending_slices = {}
+  render_error = nil
+
+  -- newThread raises on a missing file and newSoundData on out of memory; the
+  -- game should run without music rather than die on the splash screen
+  local ok, failure = pcall(function()
+    render_sound_data = love.sound.newSoundData(total_samples, NATIVE_RATE, 16, 1)
+    for _, slice in ipairs(split_piece(total_samples, threads)) do
+      local thread = love.thread.newThread(THREAD_PATH)
+      thread:start(
+        orchestra_path,
+        score_path,
+        NATIVE_RATE,
+        CHANNEL_NAME,
+        render_sound_data,
+        slice.first,
+        slice.count,
+        render_generation,
+        CANCEL_CHANNEL_NAME
+      )
+      render_threads[#render_threads + 1] = thread
+      pending_slices[slice.first] = thread
+    end
+  end)
+
+  if not ok then
+    render_error = tostring(failure)
+  end
+
+  is_rendering = #render_threads > 0
+  if not is_rendering then
+    print(render_error or "no renderer could be started")
+    render_sound_data = nil
     is_ready = true
   end
+end
+
+local function collect_render_messages()
+  local channel = love.thread.getChannel(CHANNEL_NAME)
+  while true do
+    local message = channel:pop()
+    if not message then
+      break
+    end
+    -- a cancelled render can report the same slice offset as the live one
+    if message.generation == render_generation then
+      pending_slices[message.first] = nil
+      if message.error and not render_error then
+        render_error = message.error
+      end
+    end
+  end
+
+  -- A thread that crashed never reports, which would hang the splash screen.
+  -- Drain the channel first: a thread that just finished may have pushed its
+  -- result after the loop above ran.
+  for first, thread in pairs(pending_slices) do
+    if not thread:isRunning() then
+      local thread_err = thread:getError()
+      local message = channel:pop()
+      while message do
+        if message.generation == render_generation then
+          pending_slices[message.first] = nil
+          if message.error and not render_error then
+            render_error = message.error
+          end
+        end
+        message = channel:pop()
+      end
+      if pending_slices[first] then
+        pending_slices[first] = nil
+        if not render_error then
+          render_error = thread_err or "the renderer stopped before finishing the music"
+        end
+      end
+    end
+  end
+end
+
+local function finish_rendered_piece()
+  -- every slice has reported, so these threads are already exiting
+  for _, thread in ipairs(render_threads) do
+    thread:wait()
+  end
+  render_threads = {}
+  pending_slices = {}
+  is_rendering = false
+
+  if render_error then
+    print(render_error)
+  elseif render_sound_data then
+    add_voice(love.audio.newSource(render_sound_data, "static"), true)
+  end
+  render_sound_data = nil
+  render_error = nil
+
+  is_ready = true
+end
+
+-- With no argument it replays the current piece, falling back to the main
+-- theme. Asking for the piece already playing is a no-op, otherwise it would
+-- restart and crossfade over itself.
+function Music.play(theme_name)
+  local wanted = theme_name or current_theme or themes.main
+  if wanted == current_theme and (is_rendering or active_voice ~= nil) then
+    is_ready = true
+    return
+  end
+
+  local orchestra_path, score_path = themes.paths(wanted)
+  local loaded, failure = load_music(orchestra_path, score_path)
+  if not loaded then
+    print("Music: " .. failure)
+    is_ready = true
+    return
+  end
+
+  cancel_render()
+
+  current_theme = wanted
+  program = loaded
+
+  if Settings.IS_WEB then
+    start_streaming()
+  else
+    start_render_threads(orchestra_path, score_path)
+  end
+end
+
+function Music.theme_for_level(level_id)
+  return themes.for_level(level_id)
+end
+
+function Music.stop()
+  cancel_render()
+  stop_voices()
+  queue_source = nil
+  is_ready = false
+end
+
+function Music.toggle_mute(mute)
+  is_muted = mute
+  apply_voice_volumes()
 end
 
 function Music.set_volume(volume)
@@ -313,43 +357,23 @@ function Music.set_volume(volume)
     volume = 0
   end
   Settings.IS_MUSIC_VOLUME = volume
-
-  local final_volume = is_muted and 0 or volume
-
-  if source then
-    source:setVolume(final_volume)
-  end
-
-  if queue_source then
-    queue_source:setVolume(final_volume)
-  end
+  apply_voice_volumes()
 end
 
 function Music.update(dt)
-  if not is_generating or not queue_source then
-    if not Settings.IS_WEB and is_generating_sound_data and generation_thread then
-      if generation_thread:isRunning() then
-        return
-      else
-        local sound_data = sound_data_channel:pop()
-        if sound_data then
-          source = create_audio_source(sound_data, is_muted)
-          is_generating_sound_data = false
-          is_ready = true
-          generation_thread:wait()
-          generation_thread = nil
-        end
-        return
-      end
+  if is_rendering then
+    collect_render_messages()
+    if next(pending_slices) == nil then
+      finish_rendered_piece()
     end
-    return
   end
 
-  while queue_source:getFreeBufferCount() > 0 do
-    local buffer = love.sound.newSoundData(buffer_size, web_rate, 16, 1)
-    playback_time = generate_buffer_samples(buffer, playback_time, buffer_size, web_step, amplitude, cycle_length)
-    queue_source:queue(buffer)
+  if queue_source and program then
+    queue_more_buffers(WEB_BUFFERS_PER_FRAME)
   end
+
+  -- clamp so a long hitch does not skip the crossfade straight to its end
+  update_fade(math.min(dt, 0.1))
 end
 
 function Music.is_ready()

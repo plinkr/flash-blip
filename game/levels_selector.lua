@@ -8,6 +8,7 @@ local LevelData = require("level_data")
 local Parallax = require("parallax")
 local GameState = require("gamestate")
 local ScreenUtils = require("screen_utils")
+local Music = require("music")
 
 local level_points = {}
 local selected_index = 1
@@ -197,6 +198,7 @@ function LevelsSelector.start_level(level_data)
   Parallax.load(level_data.background_color, level_data.star_colors)
   level_data:load()
   GameState.is_attract_mode = false
+  Music.play(Music.theme_for_level(level_data.id))
   Main.init_game()
   Parallax.resume()
 end
