@@ -31,10 +31,17 @@ open(f, 'w').writelines(out)" "./builds/temp/main.lua"
   # Remove overlayStats.lua file
   rm -f "./builds/temp/lib/overlayStats.lua"
 
+  # The self-check is for development only; the docs are left out by -xr!*.md below
+  rm -f "./builds/temp/lib/partitura/test_partitura.lua"
+
+  # cp copied the working tree: drop the git-ignored files, which a CI checkout never has
+  (cd ./game && git ls-files -z --others --ignored --exclude-standard) |
+    (cd ./builds/temp && xargs -0 -r rm -f --)
+
   7z a -tzip -mx=6 -mpass=15 -mtc=off \
     "./builds/1/${PRODUCT_FILE}.love" \
     ./builds/temp/* \
-    -xr!.gitkeep
+    -xr!.gitkeep '-xr!*.md'
 
   # Clean up temporary directory
   rm -rf "./builds/temp"

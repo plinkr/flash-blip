@@ -65,6 +65,11 @@ function LevelsSelector.update(dt)
     LevelsSelector.move_down()
     last_move_time = current_time
   end
+
+  local selected_point = level_points[selected_index]
+  if selected_point then
+    Music.prefetch(Music.theme_for_level(selected_point.label))
+  end
 end
 
 function LevelsSelector.draw()

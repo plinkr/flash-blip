@@ -24,6 +24,11 @@ local opcodes = require("lib.partitura.opcodes")
 
 local engine = {}
 
+-- Render threads take a piece from a shared queue in chunks of this many
+-- samples: small enough to notice a cancel quickly, large enough to keep the
+-- overhead low. The self-check renders in the same chunks.
+engine.CHUNK_SIZE = 32768
+
 -- LuaJIT has loadstring, Lua 5.2+ only load
 local compile_source = loadstring or load
 

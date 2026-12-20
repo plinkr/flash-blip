@@ -19,7 +19,7 @@ The endless mode initializes with random obstacle generation for replayability, 
 Fonts are custom-drawn as pixel-based matrices in [`custom_font.lua`](game/custom_font.lua), allowing for lightweight, code-generated typography without bitmap files.
 Reference [`text.lua`](game/text.lua) for how text is rendered and positioned in-game.
 
-Background music is generated procedurally using pure Lua code, via LÖVE's audio APIs and algorithmic composition(reference [`music.lua`](game/music.lua)), no audio assets are required. 
+Background music needs no audio files either. Each piece is two text files, an orchestra and a score in a Csound-like syntax, rendered to audio in pure Lua while the game runs and played through LÖVE's audio APIs. Arcade levels cycle through a pool of pieces: the level's piece plays first, then the others take turns. See the [`partitura` README](game/lib/partitura/README.md) for the score language and the pool, and [`music.lua`](game/music.lua) for playback.
 
 
 ## How to Play

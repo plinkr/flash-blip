@@ -56,6 +56,15 @@ local has_touchscreen = false
 local touch_start_y = nil
 local touch_id = nil
 
+local function start_endless()
+  GameState.is_attract_mode = false
+  Main.current_level_data = nil
+  love.math.setRandomSeed(os.time())
+  -- play() with no argument would keep the current lead instead
+  Music.play(Music.theme_for_level(nil))
+  Main.init_game()
+end
+
 function Input.get_menu_items()
   return menu_items
 end
@@ -101,10 +110,7 @@ function Input:keypressed(key)
     elseif key == "return" or key == "space" then
       local action = menu_items[selected_menu_item].action
       if action == "start_endless" then
-        GameState.is_attract_mode = false
-        Main.current_level_data = nil
-        love.math.setRandomSeed(os.time())
-        Main.init_game()
+        start_endless()
       elseif action == "start_arcade" then
         Game.clear_game_objects()
         GameState.set("levels")
@@ -208,6 +214,11 @@ function Input:keypressed(key)
       Settings.save_debounced()
     end
   end
+
+  -- turns last minutes; this lets a tester hear the next one now
+  if key == "n" and Settings.IS_DEBUG_ENABLED then
+    Music.skip_turn()
+  end
 end
 
 function Input:mousemove(x, y)
@@ -305,10 +316,7 @@ function Input:mousepressed(x, y, button)
         Sound.play("blip")
         local action = item.action
         if action == "start_endless" then
-          GameState.is_attract_mode = false
-          Main.current_level_data = nil
-          love.math.setRandomSeed(os.time())
-          Main.init_game()
+          start_endless()
         elseif action == "start_arcade" then
           Game.clear_game_objects()
           GameState.set("levels")

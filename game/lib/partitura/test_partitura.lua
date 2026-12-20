@@ -3,7 +3,7 @@ Self-check for the music engine. The key check renders bytebeat.orc and compares
 it sample by sample with the formula that used to be hardcoded in music.lua.
 
 Run from game/:
-  luajit -e 'require("self_check")()'
+  luajit -e 'require("lib.partitura.test_partitura")()'
 ]]
 
 local engine = require("lib.partitura.engine")
@@ -106,16 +106,22 @@ local function load_music(orchestra_path, score_path)
   local score = read_source(score_path or SCORE_PATH)
   assert(orchestra, "cannot read " .. (orchestra_path or ORCHESTRA_PATH))
   assert(score, "cannot read " .. (score_path or SCORE_PATH))
-  return engine.load(orchestra, score, SAMPLE_RATE,
-    { orchestra_name = orchestra_path or ORCHESTRA_PATH, score_name = score_path or SCORE_PATH })
+  return engine.load(
+    orchestra,
+    score,
+    SAMPLE_RATE,
+    { orchestra_name = orchestra_path or ORCHESTRA_PATH, score_name = score_path or SCORE_PATH }
+  )
 end
 
 local function check_raises(orchestra, score, expected)
   local names = { orchestra_name = "test.orc", score_name = "test.sco" }
   local ok, err = pcall(engine.compile, orchestra, score, names)
   assert(not ok, "expected this source to be rejected:\n" .. tostring(orchestra))
-  assert(tostring(err):find(expected, 1, true),
-    "expected the error to mention '" .. expected .. "', got: " .. tostring(err))
+  assert(
+    tostring(err):find(expected, 1, true),
+    "expected the error to mention '" .. expected .. "', got: " .. tostring(err)
+  )
 end
 
 -- Stubs love.sound so to_sound_data can be checked outside LOVE.
@@ -127,8 +133,12 @@ local function with_fake_sound_data(fn)
   _G.love.sound = {
     newSoundData = function()
       local data = { samples = {} }
-      function data:setSample(index, value) self.samples[index + 1] = value end
-      function data:getSample(index) return self.samples[index + 1] end
+      function data:setSample(index, value)
+        self.samples[index + 1] = value
+      end
+      function data:getSample(index)
+        return self.samples[index + 1]
+      end
       return data
     end,
   }
@@ -151,8 +161,10 @@ local function run_checks()
   for i = 1, total_samples do
     local expected = legacy_sample(i - 1, amplitude)
     local got = buffer[i] or 0
-    assert(got == expected, string.format(
-      "sample %d differs: orchestra gave %.17g, the bytebeat gave %.17g (t=%d)", i, got, expected, i - 1))
+    assert(
+      got == expected,
+      string.format("sample %d differs: orchestra gave %.17g, the bytebeat gave %.17g (t=%d)", i, got, expected, i - 1)
+    )
   end
 
   -- web streams in chunks, so chunked output must match a full render
@@ -180,17 +192,42 @@ local function run_checks()
     local piece_buffer, piece_total = engine.render(piece)
     assert(piece_total > SAMPLE_RATE, name .. " is too short to be a piece")
 
+    -- native workers write chunks in whatever order the queue hands them out,
+    -- so a piece rendered last chunk first must equal a full render
+    local queue_chunk = engine.CHUNK_SIZE
+    local reordered = {}
+    for first = math.floor((piece_total - 1) / queue_chunk) * queue_chunk, 0, -queue_chunk do
+      local count = math.min(queue_chunk, piece_total - first)
+      local chunk = {}
+      engine.render_range(piece, chunk, first, count)
+      for offset = 1, count do
+        reordered[first + offset] = chunk[offset] or 0
+      end
+    end
+    for i = 1, piece_total do
+      assert(
+        reordered[i] == (piece_buffer[i] or 0),
+        string.format("%s: chunks rendered last first differ from a full render at sample %d", name, i)
+      )
+    end
+
     local peak, energy, loudest_step = 0, 0, 0
     for i = 1, piece_total do
       local sample = piece_buffer[i] or 0
-      assert(sample == sample and sample > -1 and sample < 1,
-        name .. " leaves the audio range at sample " .. i .. ": " .. tostring(sample))
+      assert(
+        sample == sample and sample > -1 and sample < 1,
+        name .. " leaves the audio range at sample " .. i .. ": " .. tostring(sample)
+      )
       local magnitude = sample < 0 and -sample or sample
-      if magnitude > peak then peak = magnitude end
+      if magnitude > peak then
+        peak = magnitude
+      end
       energy = energy + sample * sample
       if i > 1 then
         local step = math.abs(sample - (piece_buffer[i - 1] or 0))
-        if step > loudest_step then loudest_step = step end
+        if step > loudest_step then
+          loudest_step = step
+        end
       end
     end
     assert(peak > 0.05, name .. " is silent, peak " .. peak)
@@ -198,9 +235,10 @@ local function run_checks()
     assert(loudest_step < 1, name .. " has a step the audio range cannot hold")
 
     local loop_jump = math.abs((piece_buffer[piece_total] or 0) - (piece_buffer[1] or 0))
-    assert(loop_jump <= loudest_step,
-      name .. " would click when it loops: it jumps " .. loop_jump
-        .. " where the piece itself jumps " .. loudest_step)
+    assert(
+      loop_jump <= loudest_step,
+      name .. " would click when it loops: it jumps " .. loop_jump .. " where the piece itself jumps " .. loudest_step
+    )
 
     -- a fade-in from silence passes the click check but still leaves an
     -- audible hole at every repeat
@@ -215,9 +253,14 @@ local function run_checks()
     end
     local opening = loudness(1, window)
     local closing = loudness(piece_total - window + 1, piece_total)
-    assert(opening * 2 >= closing,
-      string.format("%s starts at %.0f%% of the level it loops back from, so every repeat reopens from a hole",
-        name, opening / closing * 100))
+    assert(
+      opening * 2 >= closing,
+      string.format(
+        "%s starts at %.0f%% of the level it loops back from, so every repeat reopens from a hole",
+        name,
+        opening / closing * 100
+      )
+    )
 
     -- a piece that mixes `i` (output samples) with tick() only breaks when
     -- decimated, so the web render is checked for every piece
@@ -230,33 +273,39 @@ local function run_checks()
     engine.render_range(web_piece, web, 0, web_total)
     for i = 1, web_total do
       local sample = web[i] or 0
-      assert(sample == sample and sample > -1 and sample < 1,
-        name .. " leaves the audio range on the web build at sample " .. i .. ": " .. tostring(sample))
+      assert(
+        sample == sample and sample > -1 and sample < 1,
+        name .. " leaves the audio range on the web build at sample " .. i .. ": " .. tostring(sample)
+      )
     end
   end
 
   local main_theme = load_music(themes.paths(themes.main))
   local _, main_total = engine.render(main_theme)
-  assert(main_total == MAIN_THEME_SAMPLES,
-    "the main theme should be " .. MAIN_THEME_SAMPLES .. " samples, got " .. main_total)
+  assert(
+    main_total == MAIN_THEME_SAMPLES,
+    "the main theme should be " .. MAIN_THEME_SAMPLES .. " samples, got " .. main_total
+  )
   for level = 1, #themes.names + 1 do
     local expected = themes.names[(level - 1) % #themes.names + 1]
-    assert(themes.for_level(string.format("%02d", level)) == expected,
-      "level " .. level .. " should play " .. expected)
+    assert(themes.for_level(string.format("%02d", level)) == expected, "level " .. level .. " should play " .. expected)
   end
   assert(themes.for_level(nil) == themes.main, "a level-less game should play the main theme")
 
-  -- each native render thread gets one of these slices
-  local slice_starts = { 0, 262144, 524288, 786432, 1048576, total_samples }
-  for index = 1, #slice_starts - 1 do
-    local first, count = slice_starts[index], slice_starts[index + 1] - slice_starts[index]
-    local stretch = {}
-    engine.render_range(program, stretch, first, count)
-    for offset = 0, count - 1 do
-      assert(stretch[offset + 1] == (buffer[first + offset + 1] or 0),
-        string.format("stretch %d differs at sample %d", index, first + offset))
+  for lead_index, lead in ipairs(themes.names) do
+    local rotation = themes.rotation(lead)
+    assert(#rotation == #themes.names, lead .. " should rotate through the whole pool once")
+    for turn, name in ipairs(rotation) do
+      local expected = themes.names[(lead_index + turn - 2) % #themes.names + 1]
+      assert(name == expected, string.format("turn %d after %s should be %s, got %s", turn, lead, expected, name))
     end
   end
+  local outsider = themes.rotation("not_in_the_pool")
+  assert(
+    outsider[1] == "not_in_the_pool" and #outsider == #themes.names + 1,
+    "a lead from outside the pool should be followed by the whole pool"
+  )
+  assert(themes.lead_seconds > themes.guest_seconds, "the lead should get a longer turn than its guests")
 
   -- a range past the end of the score renders nothing
   local short = {}
@@ -274,8 +323,10 @@ local function run_checks()
   engine.render_range(program, web, web_total - 4, 8)
   for k = 0, 3 do
     local native_index = (web_total - 4 + k) * WEB_TICK_STEP + 1
-    assert(web[k + 1] == (buffer[native_index] or 0), string.format(
-      "the decimated render differs at sample %d (tick %d)", k + 1, (web_total - 4 + k) * WEB_TICK_STEP))
+    assert(
+      web[k + 1] == (buffer[native_index] or 0),
+      string.format("the decimated render differs at sample %d (tick %d)", k + 1, (web_total - 4 + k) * WEB_TICK_STEP)
+    )
   end
 
   local wrapped = {}
@@ -293,7 +344,8 @@ local function run_checks()
 
   -- `voice = 0` must reset every sample, or a conditional write would carry
   -- over from the previous sample
-  local reinitialised = engine.compile([[
+  local reinitialised = engine.compile(
+    [[
     instr 1
       voice = 0
       if (tick() % 2 == 0) then
@@ -302,15 +354,21 @@ local function run_checks()
       out voice
     endin
     i1 0 0.002
-  ]], nil, { orchestra_name = "reinit.orc" })
+  ]],
+    nil,
+    { orchestra_name = "reinit.orc" }
+  )
   local reinit_buffer = engine.render(reinitialised)
   for i = 1, 64 do
     local expected = (i % 2 == 1) and 0.5 or 0
-    assert(reinit_buffer[i] == expected,
-      "an a-rate variable kept the previous sample at " .. i .. ": " .. tostring(reinit_buffer[i]))
+    assert(
+      reinit_buffer[i] == expected,
+      "an a-rate variable kept the previous sample at " .. i .. ": " .. tostring(reinit_buffer[i])
+    )
   end
 
-  local branched = engine.compile([[
+  local branched = engine.compile(
+    [[
     instr 1
       istep = floor(tick() / 100)
       if (istep % 2 == 0) then
@@ -321,7 +379,10 @@ local function run_checks()
       out aout
     endin
     i1 0 0.01
-  ]], nil, { orchestra_name = "branch.orc" })
+  ]],
+    nil,
+    { orchestra_name = "branch.orc" }
+  )
   local branch_buffer = engine.render(branched)
   assert(#branch_buffer == 320, "expected 320 samples, got " .. #branch_buffer)
   for i = 1, 320 do
@@ -331,7 +392,8 @@ local function run_checks()
 
   -- opcodes reached only through an a-rate branch are easy to miss when
   -- registering, which shows up as a nil call at render time
-  local branch_only = engine.compile([[
+  local branch_only = engine.compile(
+    [[
     instr 1
       if (tick() > 100) then
         aout = abs(sin(tick() / 100))
@@ -341,42 +403,59 @@ local function run_checks()
       out aout
     endin
     i1 0 0.01
-  ]], nil, { orchestra_name = "branch_only.orc" })
+  ]],
+    nil,
+    { orchestra_name = "branch_only.orc" }
+  )
   local branch_only_buffer = engine.render(branch_only)
   assert(branch_only_buffer[1] == 0, "the branch should be silent before its condition holds")
   assert(branch_only_buffer[200] > 0, "the branch should be playing after its condition holds")
 
   -- same for opcodes in a later argument; also && and || must give 1 or 0
-  local later_argument = engine.compile([[
+  local later_argument = engine.compile(
+    [[
     instr 1
       aout = bitor(tick(), floor(tick() / 2))
       out aout + (1 || 0) + (0 && 5) - 2
     endin
     i1 0 0.0001
-  ]], nil, { orchestra_name = "later_argument.orc" })
+  ]],
+    nil,
+    { orchestra_name = "later_argument.orc" }
+  )
   local later_buffer = engine.render(later_argument)
-  assert(later_buffer[1] == -1,
-    "the logic operators should answer 1 and 0, not a boolean: " .. tostring(later_buffer[1]))
+  assert(
+    later_buffer[1] == -1,
+    "the logic operators should answer 1 and 0, not a boolean: " .. tostring(later_buffer[1])
+  )
   assert(later_buffer[3] == 2, "bitor() should be adding the two arguments, got " .. tostring(later_buffer[3]))
 
-  local two_notes = engine.compile([[
+  local two_notes = engine.compile(
+    [[
     instr 1
       out p4
     endin
     instr 2
       out p4
     endin
-  ]], "i1 0 0.001 0.25\ni2 0 0.001 0.5\ne\n", { orchestra_name = "notes.orc", score_name = "notes.sco" })
+  ]],
+    "i1 0 0.001 0.25\ni2 0 0.001 0.5\ne\n",
+    { orchestra_name = "notes.orc", score_name = "notes.sco" }
+  )
   local mixed = engine.render(two_notes)
   assert(mixed[1] == 0.75, "overlapping instruments should be summed, got " .. tostring(mixed[1]))
 
   -- a late note must land at its own offset in a sliced render, not at the
   -- start of the slice
-  local delayed_note = engine.compile([[
+  local delayed_note = engine.compile(
+    [[
     instr 1
       out 1
     endin
-  ]], "i1 0.5 0.25\ne\n", { orchestra_name = "delayed.orc", score_name = "delayed.sco" })
+  ]],
+    "i1 0.5 0.25\ne\n",
+    { orchestra_name = "delayed.orc", score_name = "delayed.sco" }
+  )
   delayed_note.sample_rate = 8
   local delayed_full, delayed_total = engine.render(delayed_note)
   assert(delayed_total == 6, "expected 6 samples for delayed note, got " .. delayed_total)
@@ -388,15 +467,19 @@ local function run_checks()
   local delayed_chunk = {}
   engine.render_range(delayed_note, delayed_chunk, 0, 6)
   for i = 1, 6 do
-    assert((delayed_chunk[i] or 0) == (delayed_full[i] or 0),
-      string.format("chunked render differs from full at sample %d", i))
+    assert(
+      (delayed_chunk[i] or 0) == (delayed_full[i] or 0),
+      string.format("chunked render differs from full at sample %d", i)
+    )
   end
 
   local delayed_split = {}
   engine.render_range(delayed_note, delayed_split, 2, 4)
   for i = 1, 4 do
-    assert((delayed_split[i] or 0) == (delayed_full[2 + i] or 0),
-      string.format("sliced render differs from full at offset %d", i))
+    assert(
+      (delayed_split[i] or 0) == (delayed_full[2 + i] or 0),
+      string.format("sliced render differs from full at offset %d", i)
+    )
   end
 
   check_raises("instr 1\n  out 1\n", "i1 0 1\n", "test.orc:3: missing 'endin'")
@@ -412,13 +495,23 @@ local function run_checks()
   check_raises("instr 1\n  out 1\nendin\n", "f1 0 4 1 0\n", "'f1' is not supported")
   check_raises("instr 1\n  out 1\n  out 1\nendin\ninstr 1\n  out 2\nendin\n", "i1 0 1\n", "declared twice")
   check_raises("sr = 32000\ninstr 1\n  out sr\nendin\nsr = 44100\n", "i1 0 1\n", "before the first 'instr'")
+  check_raises("instr 1\n  out 1.2.3\nendin\n", "i1 0 1\n", "malformed number '1.2.3")
+  check_raises("instr 1\n  out 1e\nendin\n", "i1 0 1\n", "malformed number '1e")
 
-  local guarded = engine.compile([[
+  local numbers = engine.compile("instr 1\n  out 2.5e-1 + .5 + 1E1 - 10\nendin\n", "i1 0 0.001\n")
+  local numbers_buffer = engine.render(numbers)
+  assert(numbers_buffer[1] == 0.75, "number literals parsed wrong, got " .. tostring(numbers_buffer[1]))
+
+  local guarded = engine.compile(
+    [[
     instr 1
       out 1 / (floor(tick() / 100) - 1)
     endin
     i1 0 0.01
-  ]], nil, { orchestra_name = "guard.orc" })
+  ]],
+    nil,
+    { orchestra_name = "guard.orc" }
+  )
   local guarded_buffer = engine.render(guarded)
   assert(guarded_buffer[1] == -1, "the score should still be right before the division blows up")
   with_fake_sound_data(function()
@@ -432,7 +525,8 @@ local function run_checks()
 
   -- generated code precedence: `||` inside if/arithmetic/!, and a negated
   -- negative constant, which would emit "--" (a Lua comment)
-  local logic = engine.compile([[
+  local logic = engine.compile(
+    [[
     instr 1
       t = tick()
       gate = 0
@@ -443,12 +537,22 @@ local function run_checks()
       out gate + (t == 0 || t == 1) * 10 + !(t == 0 || t == 1) * 100 + negated * 1000
     endin
     i1 0 0.000125
-  ]], nil, { orchestra_name = "logic.orc" })
+  ]],
+    nil,
+    { orchestra_name = "logic.orc" }
+  )
   local logic_buffer = engine.render(logic)
   local logic_expected = { 5011, 5011, 5100, 5100 }
   for i = 1, #logic_expected do
-    assert(logic_buffer[i] == logic_expected[i], string.format(
-      "logical operators at sample %d: expected %d, got %s", i, logic_expected[i], tostring(logic_buffer[i])))
+    assert(
+      logic_buffer[i] == logic_expected[i],
+      string.format(
+        "logical operators at sample %d: expected %d, got %s",
+        i,
+        logic_expected[i],
+        tostring(logic_buffer[i])
+      )
+    )
   end
 
   local elapsed = os.clock() - started

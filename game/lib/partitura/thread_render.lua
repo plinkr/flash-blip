@@ -1,74 +1,82 @@
 --[[
-Renders one slice of a piece into a SoundData shared with the other render
-threads (native builds only, see music.lua).
+Render worker for native builds, started by music.lua. A render is one job: a
+queue of chunk offsets shared by every worker of that job.
 
-  thread:start(orchestra_path, score_path, sample_rate, channel_name, sound_data,
-    first, count, generation, cancel_channel_name)
+  thread:start(orchestra_path, score_path, sample_rate, queue, results, stop, sound_data)
 
-Pushes { first, generation[, error] } when done. Each thread recompiles the
-piece itself because compiled functions cannot cross a thread boundary.
+queue, results and stop are channels owned by the job.
+
+The first worker is started without sound_data. It compiles the piece to size
+it, allocates the SoundData, queues every chunk offset and pushes
+{ sound_data, chunks } to results, so the main thread never compiles a piece.
+Helpers, the workers started later, receive that SoundData and take chunks
+from the same queue.
+
+Every worker pushes { first } to results for each chunk it writes, or
+{ error } once, and exits when the queue is empty or stop holds a value.
+
+Each worker compiles the piece itself, because compiled functions cannot cross
+a thread boundary. Threads are never reused: a Lua state that has already
+rendered other pieces runs 1.5 to 4 times slower, because its old JIT traces
+get in the way.
 ]]
 
 require("love.sound")
 
 local engine = require("lib.partitura.engine")
 
-local orchestra_path, score_path, sample_rate, channel_name, sound_data, first_sample, sample_count, generation, cancel_channel_name =
-  ...
-local channel = love.thread.getChannel(channel_name)
-local cancel_channel = cancel_channel_name and love.thread.getChannel(cancel_channel_name)
+local orchestra_path, score_path, sample_rate, queue, results, stop, sound_data = ...
 
--- small enough to notice a cancel quickly, large enough to keep overhead low
-local CHUNK_SIZE = 32768
-
-local function is_cancelled()
-  if not cancel_channel then
-    return false
+local function read(path)
+  local text = love.filesystem.read(path)
+  if not text then
+    error("could not read " .. tostring(path), 0)
   end
-  local current = cancel_channel:peek()
-  return current ~= nil and current ~= generation
+  return text
 end
 
-local function report(message)
-  channel:push({ first = first_sample, generation = generation, error = message })
+local function load_program()
+  local names = { orchestra_name = orchestra_path, score_name = score_path }
+  return engine.load(read(orchestra_path), read(score_path), sample_rate, names)
 end
 
-local orchestra = love.filesystem.read(orchestra_path)
-local score = love.filesystem.read(score_path)
-
-if not orchestra or not score then
-  report("could not read " .. tostring(orchestra_path) .. " or " .. tostring(score_path))
-  return
+local function queue_chunks(program)
+  local total = engine.total_samples(program)
+  if total <= 0 then
+    error(tostring(score_path) .. ": the piece has no length, it needs at least one note", 0)
+  end
+  sound_data = love.sound.newSoundData(total, sample_rate, 16, 1)
+  local chunks = 0
+  for first = 0, total - 1, engine.CHUNK_SIZE do
+    queue:push(first)
+    chunks = chunks + 1
+  end
+  results:push({ sound_data = sound_data, chunks = chunks })
 end
 
-local cancelled = false
-local ok, failure = pcall(function()
-  local program =
-    engine.load(orchestra, score, sample_rate, { orchestra_name = orchestra_path, score_name = score_path })
-  local rendered = 0
-  while rendered < sample_count do
-    if is_cancelled() then
-      cancelled = true
+local function render_chunks(program)
+  local total = sound_data:getSampleCount()
+  while stop:peek() == nil do
+    local first = queue:pop()
+    if not first then
       return
     end
-    local chunk = math.min(CHUNK_SIZE, sample_count - rendered)
+    local count = math.min(engine.CHUNK_SIZE, total - first)
     local samples = {}
-    engine.render_range(program, samples, first_sample + rendered, chunk)
-    if is_cancelled() then
-      cancelled = true
-      return
-    end
-    engine.write_sound_data(sound_data, samples, chunk, first_sample + rendered)
-    rendered = rendered + chunk
+    engine.render_range(program, samples, first, count)
+    engine.write_sound_data(sound_data, samples, count, first)
+    results:push({ first = first })
   end
+end
+
+local ok, failure = pcall(function()
+  local program = load_program()
+  if not sound_data then
+    queue_chunks(program)
+  end
+  render_chunks(program)
 end)
 
-if cancelled then
-  return
-end
-
-if ok then
-  channel:push({ first = first_sample, generation = generation })
-else
-  report("could not render " .. tostring(orchestra_path) .. ": " .. tostring(failure))
+if not ok then
+  results:push({ error = "could not render " .. tostring(orchestra_path) .. ": " .. tostring(failure) })
 end

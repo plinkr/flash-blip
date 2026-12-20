@@ -72,7 +72,9 @@ runs:
     - name: Copy love assets
       shell: bash
       run: |
-        rsync -av --exclude='.gitkeep' --exclude='lib/overlayStats.lua' ./game/* ./tools/love-android/app/src/embed/assets/
+        rsync -av --exclude='.gitkeep' --exclude='lib/overlayStats.lua' \
+          --exclude='*.md' --exclude='lib/partitura/test_partitura.lua' \
+          ./game/* ./tools/love-android/app/src/embed/assets/
         # Remove debug-related code from main.lua
         python3 -c "import re, sys; f=sys.argv[1]; lines=open(f).readlines(); out=[]; skip=False; depth=0
         for l in lines:

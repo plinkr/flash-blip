@@ -263,6 +263,7 @@ function love.load()
   Help.load()
   LevelsSelector.load()
   PlayerProgress.load()
+  Music.prefetch(Music.theme_for_level(PlayerProgress.get_current_level()))
   hi_score = PlayerProgress.get_endless_high_score()
 
   UpdateChecker.start()

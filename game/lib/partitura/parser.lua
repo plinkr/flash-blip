@@ -7,7 +7,7 @@ Parser for a small subset of Csound's orchestra (.orc) and score (.sco) syntax.
 
   instrument  instr 1           ; "instr 1, 2" also declares several
               i1 = p2 + 1
-              aout oscili 0.5, 220
+              aout limit i1, -1, 1
               out aout
               endin
 
@@ -40,11 +40,28 @@ local KEYWORDS = {
 }
 
 local TWO_CHAR_OPS = {
-  ["<="] = true, [">="] = true, ["=="] = true, ["!="] = true, ["&&"] = true, ["||"] = true, [".."] = true,
+  ["<="] = true,
+  [">="] = true,
+  ["=="] = true,
+  ["!="] = true,
+  ["&&"] = true,
+  ["||"] = true,
+  [".."] = true,
 }
 local ONE_CHAR_OPS = {
-  ["+"] = true, ["-"] = true, ["*"] = true, ["/"] = true, ["%"] = true, ["^"] = true,
-  ["<"] = true, [">"] = true, ["="] = true, ["!"] = true, ["("] = true, [")"] = true, [","] = true,
+  ["+"] = true,
+  ["-"] = true,
+  ["*"] = true,
+  ["/"] = true,
+  ["%"] = true,
+  ["^"] = true,
+  ["<"] = true,
+  [">"] = true,
+  ["="] = true,
+  ["!"] = true,
+  ["("] = true,
+  [")"] = true,
+  [","] = true,
 }
 
 local COMPARISONS = { ["<"] = true, [">"] = true, ["<="] = true, [">="] = true, ["=="] = true, ["!="] = true }
@@ -95,27 +112,17 @@ local function tokenize(source, source_name)
       push("name", "0dbfs", line)
       pos = pos + 5
     elseif c:match("%d") or (c == "." and source:sub(pos + 1, pos + 1):match("%d")) then
-      -- Lua patterns cannot anchor at an init position, so find from pos and
-      -- check where the match started. The exponent is looked for separately
-      -- because an optional group is not expressible in a Lua pattern.
-      local first, last = source:find("%d*%.?%d+", pos)
-      if first ~= pos then
-        fail(line, "malformed number '" .. source:sub(pos, pos + 8) .. "'")
-      end
-      if source:sub(last + 1, last + 1) == "e" or source:sub(last + 1, last + 1) == "E" then
-        local exponent_first, exponent_last = source:find("[-+]?%d+", last + 2)
-        if exponent_first == last + 2 then
-          last = exponent_last
-        end
-      end
-      local consumed = last - pos + 1
-      local number = tonumber(source:sub(pos, pos + consumed - 1))
-      local next_char = source:sub(pos + consumed, pos + consumed)
-      if not number or (next_char and next_char:match("[%w_.]")) then
+      -- The branch guard makes the mantissa match certain. The exponent is a
+      -- second find because a Lua pattern cannot make a group optional.
+      local _, last = source:find("^%d*%.?%d+", pos)
+      local _, exponent_last = source:find("^[eE][-+]?%d+", last + 1)
+      last = exponent_last or last
+      local number = tonumber(source:sub(pos, last))
+      if not number or source:sub(last + 1, last + 1):match("[%w_.]") then
         fail(line, "malformed number '" .. source:sub(pos, pos + 8) .. "'")
       end
       push("num", number, line)
-      pos = pos + consumed
+      pos = last + 1
     elseif c:match("[%a_]") then
       local first, last = source:find("[%a_][%w_]*", pos)
       local word = source:sub(first, last)
@@ -351,7 +358,7 @@ function Parser:parse_statement()
     elseif self:peek().t == "op" and self:peek().v == "(" then
       expr = { op = "call", name = token.v, args = self:parse_arguments(), line = token.line }
     elseif self:peek().t == "name" and not KEYWORDS[self:peek().v] then
-      -- csound also writes "aout oscili 0.5, 220", without an '=' or parens
+      -- csound also writes "aout limit i1, -1, 1", without an '=' or parens
       local call_token = self:advance()
       local args = {}
       if not self:at_end_of_line() then

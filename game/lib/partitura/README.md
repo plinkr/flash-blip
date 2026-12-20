@@ -1,8 +1,8 @@
 # Partitura
 
 The game music is written as small text scores in a Csound-like syntax and
-rendered by this engine at load time. To change the music, edit a `.orc`/`.sco`
-pair in `themes/`; no Lua changes needed.
+rendered by this engine while the game runs. To change the music, edit a
+`.orc`/`.sco` pair in `themes/`; no Lua changes needed.
 
 ```
 themes/<name>.orc + .sco -> parser.lua -> engine.lua -> samples -> love.audio
@@ -19,8 +19,8 @@ so LuaJIT turns the per sample loop into plain machine arithmetic.
 | `parser.lua` | Parses `.orc` and `.sco`; errors come out as `file:line: message`. |
 | `opcodes.lua` | Functions an orchestra can call, with fixed arity. |
 | `engine.lua` | Decides what runs per note vs per sample, generates the Lua, renders. |
-| `thread_render.lua` | `love.thread` body that renders one slice of a piece. |
-| `themes.lua` | The pool of pieces and the order levels play them in. |
+| `thread_render.lua` | `love.thread` body that renders chunks of a piece from a shared queue. |
+| `themes.lua` | The pool of pieces, their level order and the rotation turn lengths. |
 | `themes/` | The pieces, one `<name>.orc` and `<name>.sco` each. |
 | `test_partitura.lua` | Self-check, see below. |
 
@@ -60,7 +60,7 @@ e                          ; end of score (optional)
   Comparisons and logic give 1 or 0. `..` joins strings, which is how a long
   pattern is written one bar per line. Comments are `;`, `//` and `/* */`.
 * Opcodes are calls, `floor(x)`, or the Csound statement form
-  `aout oscili 0.5, 220`. Unknown opcodes, wrong argument counts, undefined
+  `aout limit x, 0, 1`. Unknown opcodes, wrong argument counts, undefined
   variables and a missing `endin` are reported when the piece loads, not
   halfway through playing it.
 * Opcodes: `int floor ceil frac abs sqrt exp log pow tanh sin cos min max
@@ -90,40 +90,90 @@ shapes: square `(frac(phase) < 0.5) * 2 - 1`, triangle
 
 `game/music.lua` owns playback, volume and mute.
 
-* Native: the piece is split across up to six threads that write into one
-  shared `SoundData`, then it loops as a static source. Rendering happens once,
-  during the splash screen, and costs nothing afterwards.
-* Web (love.js): without a JIT a full render takes too long, so the piece is
-  streamed in 64 ms buffers at 8 kHz. `tick_step` keeps the same orchestra at
-  the same pitch at any output rate, and `loop` wraps the render.
+### Native
 
-Switching pieces crossfades over 0.6 s: the old piece keeps playing while the
-new one renders. A missing or broken piece is printed and skipped; whatever was
-playing carries on, and `Music.is_ready()` still turns true so the splash screen
-never hangs.
+A piece is rendered once into a `SoundData` and looped as a static source, so
+playing it costs nothing.
+
+* Rendering runs on worker threads (`thread_render.lua`), never on the main
+  thread, where compiling a piece alone would stall a frame. The first worker
+  compiles the piece, allocates the `SoundData` and queues it in 32768-sample
+  chunks; every worker takes chunks from that queue.
+* A piece the game is waiting for gets up to six workers. A piece prefetched in
+  the background gets one, because a second busy thread makes frames late on a
+  two core machine. Asking for a piece that is being prefetched adds workers to
+  its queue instead of starting over.
+* Each piece gets fresh threads. A Lua state that renders piece after piece is
+  1.5 to 4 times slower, because traces from earlier pieces get in the way of
+  the JIT.
+* Rendered pieces stay in a cache capped at 32 MiB, least recently used out
+  first. The whole pool is 25 MiB today, so nothing is evicted yet.
+  `Music.stop()` empties the cache.
+
+### Web (love.js)
+
+Without a JIT a full render takes too long, so the piece is streamed in 64 ms
+buffers at 8 kHz and no audio is cached. `tick_step` keeps the same orchestra
+at the same pitch at any output rate, and `loop` wraps the render.
+
+The next piece is compiled and its first buffers rendered ahead of time, one
+step per frame, so the change does not stall a frame. Only one piece is
+prepared at a time.
+
+### Changing pieces
+
+While a piece plays, the game prepares the one it expects to need next:
+
+* the piece hinted with `Music.prefetch`. The level selector hints the theme of
+  the selected level, and the game hints the theme of the player's current
+  level when it starts. A hint has to rest for 0.3 s before it is prepared, so
+  scrolling through the levels does not start a render for each one;
+* otherwise, the next piece of the rotation.
+
+A piece that is ready starts in the frame it is asked for. One that is not
+renders while the old piece keeps playing on native, and is compiled on the
+spot on web, which can stall that frame. Either way the change crossfades over
+0.6 s.
+
+A missing or broken piece is printed and skipped; whatever was playing carries
+on, and `Music.is_ready()` still turns true so the splash screen never hangs.
+A piece that failed is not prefetched again, but asking for it retries.
 
 ## Theme pool
 
-`themes.lua` lists the pieces in level order and wraps around after the last
-one. The game starts on `themes.main` (`bytebeat`) until a level asks for
-something else. Asking for the piece already playing is a no-op, so re-entering
-a level does not restart its music.
+`themes.lua` lists the pieces in level order, wrapping after the last one. The
+game starts on `themes.main` (`bytebeat`) until a level asks for its own piece.
+Endless mode plays the main theme.
 
-To add a piece, put the two files in `themes/` and add its name to
-`themes.lua`.
+The piece asked for is the lead of a rotation, so a long level does not loop a
+single piece. The lead plays for `lead_seconds` (2 minutes), then every other
+piece takes a `guest_seconds` turn (1 minute) in pool order, and the lead comes
+back. Asking for the lead already in rotation is a no-op, so re-entering a
+level does not restart its music.
+
+To hear the changes without waiting, run the game with `--debug` and press `n`
+to end the current turn.
+
+To add a piece, put the two files in `themes/` and append its name to
+`themes.lua`. Inserting it earlier changes the piece of every later level.
 
 ## Checking it
 
 ```
-cd game && luajit -e 'require("self_check")()'
+cd game && luajit -e 'require("lib.partitura.test_partitura")()'
 ```
 
 The key check renders `bytebeat.orc` and compares it sample by sample with the
 formula the game used to hardcode, so any edit that changes a sample fails.
-It also checks every piece in the pool (audible, in range, no click at the loop
-point, web render in range), that sliced and chunked renders match a full one,
-and that malformed sources give a readable error. It runs under plain LuaJIT,
-without LOVE.
+It also checks:
+
+* every piece in the pool: audible, in range, no click at the loop point, web
+  render in range, and its chunks rendered out of order equal to a full render;
+* that the small buffers web streams match a full render;
+* the level order and the rotation of every lead;
+* that malformed sources give a readable error.
+
+It runs under plain LuaJIT, without LOVE, in about a minute.
 
 ## Keeping it fast
 

@@ -36,9 +36,12 @@ runs:
         # Remove overlayStats.lua file
         rm -f "./builds/temp/lib/overlayStats.lua"
 
+        # The self-check is for development only; the docs are left out by -xr!*.md below
+        rm -f "./builds/temp/lib/partitura/test_partitura.lua"
+
         7z a -tzip -mx=9 -mpass=15 -mtc=off \
         "${{ inputs.output_folder }}/${{ inputs.product_file }}.love" \
-        ./builds/temp/* -xr!.gitkeep
+        ./builds/temp/* -xr!.gitkeep '-xr!*.md'
 
         # Clean up temporary directory
         rm -rf "./builds/temp"
