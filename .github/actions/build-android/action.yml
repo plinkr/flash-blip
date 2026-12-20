@@ -54,7 +54,7 @@ runs:
     - name: Install tools
       uses: ./.github/actions/install-tools
     - name: Checkout love-android ${{ inputs.android_love_version }}
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: love2d/love-android
         ref: ${{ inputs.android_love_version }}
@@ -62,7 +62,7 @@ runs:
         path: ./tools/love-android
         fetch-depth: 1
     - name: Checkout lua-https
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: oval-tutu/lua-https
         submodules: recursive
@@ -120,17 +120,16 @@ runs:
         convert ./resources/icon.png -resize 192x192 ./tools/love-android/app/src/main/res/drawable-xxxhdpi/love.png
         convert ./resources/icon.png -resize 512x512 ./tools/love-android/love_icon_512x512.png
     - name: Get Java ${{ inputs.android_java_version }}
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@v6
       with:
         cache: gradle
         distribution: temurin
         java-version: ${{ inputs.android_java_version }}
     - name: Setup Android SDK
-      uses: android-actions/setup-android@v3.2.2
+      uses: android-actions/setup-android@v4.0.4
       with:
         cmdline-tools-version: ${{ inputs.android_cmdline_tools_version }}
         packages: >-
-          tools
           platform-tools
           platforms;android-34
           build-tools;33.0.1
